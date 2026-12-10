@@ -6,6 +6,8 @@ MTUBytes=9001
 
 [Network]
 DHCP=yes
+# This only sets dad_transmits=0. 98-ipv6-accept-dad.rules also sets accept_dad=0,
+# which skips the kernel's random DAD start delay on the link-local address.
 IPv6DuplicateAddressDetection=0
 LLMNR=no
 DNSDefaultRoute=yes
