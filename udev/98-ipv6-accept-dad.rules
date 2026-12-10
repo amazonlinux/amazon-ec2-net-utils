@@ -1,0 +1,15 @@
+# Don't run IPv6 Duplicate Address Detection (DAD) on ENIs. A VPC assigns every address on
+# an ENI, and the link-local address is derived from the ENI's unique MAC, so DAD can't
+# find a duplicate.
+#
+# IPv6DuplicateAddressDetection=0 in 80-ec2.network is not enough on its own: networkd
+# turns it into dad_transmits=0, which stops the DAD probes, but the kernel still waits a
+# random 0..router_solicitation_delay (1 s by default) before the zero-probe DAD on the
+# link-local address. networkd keeps the link in "configuring" until that address is
+# usable, so network-online.target (and everything ordered after it, such as sshd via
+# cloud-init) waits up to 1 s per boot and per hotplugged ENI. accept_dad=0 skips DAD,
+# and so that wait, for addresses added after it is set.
+#
+# networkd only configures a link after udev has finished processing it, so this is in
+# place before the link comes up.
+SUBSYSTEM=="net", ACTION=="add", ENV{ID_NET_DRIVER}=="vif|ena|ixgbevf", RUN+="/sbin/sysctl -q -e -w net/ipv6/conf/$name/accept_dad=0"

@@ -10,7 +10,7 @@ Homepage: https://github.com/amazonlinux/amazon-ec2-net-utils
 
 Package: amazon-ec2-net-utils
 Architecture: all
-Depends: systemd, udev, curl, iproute2, bash, coreutils, ${misc:Depends}
+Depends: systemd, udev, curl, iproute2, bash, coreutils, procps, ${misc:Depends}
 Description: utilities for managing network interfaces in Amazon EC2
  amazon-ec2-net-utils provides udev integration and helper utilities
  to manage network configuration in the Amazon EC2 cloud environment

@@ -14,6 +14,7 @@ BuildArch: noarch
 BuildRequires: make
 Requires: systemd-networkd, udev, curl, iproute
 Requires: /usr/bin/md5sum
+Requires: /usr/sbin/sysctl
 Requires: (systemd-resolved or systemd < 250)
 
 %description
@@ -34,6 +35,7 @@ make install DESTDIR=%{buildroot} PREFIX=/usr
 /usr/lib/systemd/system/refresh-policy-routes@.timer
 /usr/lib/systemd/system/set-hostname-imds.service
 
+/usr/lib/udev/rules.d/98-ipv6-accept-dad.rules
 /usr/lib/udev/rules.d/99-vpc-policy-routes.rules
 %{_bindir}/setup-policy-routes
 %{_bindir}/set-hostname-imds
