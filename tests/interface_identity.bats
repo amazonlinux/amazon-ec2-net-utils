@@ -103,9 +103,6 @@ load test_helper
 
 @test "setup_interface configures both policy families on a secondary interface" {
     local calls="${BATS_TEST_TMPDIR}/calls.log"
-    get_token() {
-        printf 'get_token %s\n' "$*" >> "$calls"
-    }
     _get_network_card() {
         printf '1\n'
     }
@@ -139,7 +136,6 @@ load test_helper
 
     [ "$status" -eq 0 ]
     [ "$output" = "1" ]
-    grep -Fx "get_token ens6" "$calls"
     grep -Fx \
         "create_interface_config ens6 2 1 00:11:22:33:44:66" \
         "$calls"

@@ -34,6 +34,7 @@ iface="$1"
 mkdir -p "$runtimeroot"
 
 do_setup() {
+    imds_stream_start
     ether=$(cat "${sys_class_net}/${iface}/address")
 
     declare -i changes=0

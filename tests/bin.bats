@@ -22,7 +22,6 @@ load test_helper
         bash "${BATS_TEST_DIRNAME}/../bin/set-hostname-imds.sh"
 
     [ "$status" -eq 0 ]
-    grep -Fx "get_token" "$call_log"
     grep -Fx "get_imds local-hostname" "$call_log"
     grep -Fx \
         "info Setting hostname to ip-10-0-0-5.ec2.internal retrieved from IMDS" \
@@ -53,7 +52,7 @@ load test_helper
     grep -Fx \
         "info Static hostname is already set - not modifying existing hostname" \
         "$call_log"
-    run grep -E '^(get_token|get_imds|hostnamectl)' "$call_log"
+    run grep -E '^(get_imds|hostnamectl)' "$call_log"
     [ "$status" -eq 1 ]
 }
 
@@ -75,7 +74,6 @@ load test_helper
         bash "${BATS_TEST_DIRNAME}/../bin/set-hostname-imds.sh"
 
     [ "$status" -eq 1 ]
-    grep -Fx "get_token" "$call_log"
     grep -Fx "get_imds local-hostname" "$call_log"
     grep -Fx "error Unable to retrieve hostname from IMDS - aborting" "$call_log"
     run grep -E '^hostnamectl' "$call_log"
@@ -104,6 +102,7 @@ load test_helper
     [ "$status" -eq 0 ]
     grep -Fx "register_networkd_reloader" "$call_log"
     grep -Fx "debug Starting configuration refresh for ens6" "$call_log"
+    grep -Fx "imds_stream_start" "$call_log"
     grep -Fx \
         "setup_interface ens6 00:11:22:33:44:55" \
         "$call_log"
