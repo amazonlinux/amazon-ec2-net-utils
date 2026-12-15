@@ -4,6 +4,10 @@ _record_call() {
     printf '%s\n' "$*" >> "$CALL_LOG"
 }
 
+imds_stream_start() {
+    _record_call "imds_stream_start"
+}
+
 register_networkd_reloader() {
     _record_call "register_networkd_reloader"
 }

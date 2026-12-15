@@ -4,10 +4,6 @@ _record_call() {
     printf '%s\n' "$*" >> "$CALL_LOG"
 }
 
-get_token() {
-    _record_call "get_token"
-}
-
 get_imds() {
     _record_call "get_imds $*"
     if [ -n "${MOCK_IMDS_HOSTNAME:-}" ]; then

@@ -25,99 +25,24 @@ declare -g PACKAGE_VERSION="AMAZON_EC2_NET_UTILS_VERSION"
 if [ -z "$PACKAGE_VERSION" ]; then
     PACKAGE_VERSION="unknown"
 fi
-declare -g -r USER_AGENT="amazon-ec2-net-utils/$PACKAGE_VERSION"
-declare -g -a -r imds_endpoints=("http://169.254.169.254/latest" "http://[fd00:ec2::254]/latest")
-declare -g -r imds_token_path="api/token"
 declare -g -r syslog_facility="user"
 declare -g -r syslog_tag="ec2net"
 declare -g -i -r rule_base=10000
-declare -g -r default_route="DEFAULT"
+# Freshness (systemd-imds --refresh) for cached IMDS answers: DEFAULT for values that do not
+# change while an instance runs, DYNAMIC for values that can (secondary IPs, ENI attach).
+declare -g -r DEFAULT_REFRESH="60m"
+declare -g -r DYNAMIC_REFRESH="30s"
+# For the retry loops which wait for device-number and network-card to propagate to IMDS after an
+# ENI is attached: short (systemd-imds' minimum), so that each retry asks IMDS again.
+declare -g -r PROPAGATION_REFRESH="1s"
+# The systemd-imds client; tests may override
+declare -g -r systemd_imds_bin="${EC2_NET_UTILS_SYSTEMD_IMDS_OVERRIDE:-/usr/lib/systemd/systemd-imds}"
 
 # Systemd installs routes with a metric of 1024 by default.  We
 # override to a lower metric to ensure that our fully configured
 # interfaces are preferred over those in the process of being
 # configured.
 declare -g -i -r metric_base=512
-declare -g imds_endpoint=""
-declare -g imds_token=""
-declare -g imds_interface=""
-
-make_token_request() {
-    local ep=${1:-""}
-    local interface=${2:-""}
-    local -a curl_opts=(
-        --max-time 5
-        --connect-timeout 0.15
-        -s
-        --fail
-        -X PUT 
-        -H "X-aws-ec2-metadata-token-ttl-seconds: 60"
-        -A "$USER_AGENT"
-        )
-    if [ -n "$interface" ]; then
-        curl_opts+=(--interface "$interface")
-    fi
-    curl "${curl_opts[@]}" "${ep}/${imds_token_path}"
-}
-
-get_lowest_secondary_interface() {
-    # This is the best effort guess at what the lowest secondary interface would be.
-    # We know that systemd will use either en or eth as default prefix.
-    # It will return empty if there are no secondary interfaces.
-    basename -a /sys/class/net/* | grep -E '^e(n|th)' | sort -V  | sed -n '2p'
-}
-
-get_token() {
-    # Try getting a token early, using each endpoint in
-    # turn. Whichever interface and endpoint responds will be used for all the IMDS calls
-    # used to setup the interface. For IMDS interface we will
-    # try to call the IMDS from its self first, failing that the
-    # primary eni, and failing that the best guess at the 
-    # lowest secondary eni if available.
-    # On initial interface setup, we'll retry
-    # this operation for up to 30 seconds, but on subsequent
-    # invocations we avoid retrying
-    local deadline
-    local intf=${1:-""}
-    local self=$intf
-    deadline=$(date -d "now+30 seconds" +%s)
-    local old_opts=$-
-    
-    while [ "$(date +%s)" -lt $deadline ]; do
-        for ep in "${imds_endpoints[@]}"; do
-            set +e
-            if [ -n "$intf" ]; then
-                imds_token=$(make_token_request "$ep" "$intf")
-            fi
-
-            if [ -z "$imds_token" ]; then
-                imds_token=$(make_token_request "$ep")
-                intf="$default_route"
-            fi
-
-            if [ -z "$imds_token" ]; then
-                lowest_secondary=$(get_lowest_secondary_interface)
-                if [ -n "$lowest_secondary" ]; then
-                    imds_token=$(make_token_request "$ep" "$lowest_secondary")
-                    intf="$lowest_secondary"
-                fi
-            fi
-            [[ $old_opts = *e* ]] && set -e
-
-            if [ -n "$imds_token" ]; then
-                debug "Got IMDSv2 token for interface ${self} from ${ep} via ${intf}"
-                imds_endpoint=$ep
-                imds_interface=$intf
-                return
-            fi
-        done
-
-        if [ ! -v EC2_IF_INITIAL_SETUP ]; then
-            break
-        fi
-        sleep 0.5
-    done
-}
 
 log() {
     local priority
@@ -137,42 +62,71 @@ error() {
     log err "$@"
 }
 
+# One "systemd-imds --stream" for all lookups of a run, so that they share one connection to
+# systemd-imdsd instead of starting a process and a connection each. It must be started from the
+# main shell: lookups in command substitutions can use it, lookups in pipelines and other
+# subshells cannot and run systemd-imds for each lookup instead.
+imds_stream_start() {
+    [ -n "${IMDS_STREAM_PID:-}" ] && return 0
+    coproc IMDS_STREAM {
+        exec "$systemd_imds_bin" --stream \
+            2> >(logger --id=$$ --priority "${syslog_facility}.err" --tag "$syslog_tag")
+    }
+}
+
+# Look up a key through the stream into $imds_value. Returns 0 if IMDS has the key, 1 if it does
+# not or answered with an error, and 2 if the stream cannot be used. After a failure in the middle
+# of a lookup the stream is stopped, so that no later lookup reads the reply meant for this one.
+imds_stream_get() {
+    local key=$1 refresh=$2 status len error_name
+    imds_value=""
+
+    [ -n "${IMDS_STREAM_PID:-}" ] && [ -n "${IMDS_STREAM[1]:-}" ] || return 2
+    kill -0 "$IMDS_STREAM_PID" 2>/dev/null || return 2
+    # In a subshell other than a command substitution, the stream's descriptors are closed.
+    { : 1>&"${IMDS_STREAM[1]}"; } 2>/dev/null || return 2
+
+    trap '' PIPE
+    if ! printf -- '--refresh=%s /meta-data/%s\n' "$refresh" "$key" 1>&"${IMDS_STREAM[1]}" 2>/dev/null ||
+        ! IFS=' ' read -r -t 60 status len _ error_name <&"${IMDS_STREAM[0]}" ||
+        ! [[ $len =~ ^[0-9]+$ ]] ||
+        { [ "$len" -gt 0 ] && ! LC_ALL=C IFS= read -r -t 60 -N "$len" imds_value <&"${IMDS_STREAM[0]}"; }; then
+        trap - PIPE
+        error "[get_meta] ${key}: no usable reply from systemd-imds --stream, stopping it"
+        kill "$IMDS_STREAM_PID" 2>/dev/null || true
+        imds_value=""
+        return 2
+    fi
+    trap - PIPE
+    # Report what systemd-imdsd said: the Varlink error name, and for io.systemd.System
+    # errors also the errno name. A missing key is often expected, so only at debug level.
+    case $status in
+        ok) ;;
+        not-found) debug "[get_meta] ${key}: not found" ;;
+        error) error "[get_meta] ${key}: ${error_name:-unknown error}" ;;
+        *) error "[get_meta] ${key}: unexpected reply status ${status}" ;;
+    esac
+    [ "$status" = ok ]
+}
+
 get_meta() {
     local key=$1
     local max_tries=${2:-10}
+    local refresh=${3:-$DEFAULT_REFRESH}
     declare -i attempts=0
 
-    debug "[get_meta] Querying IMDS for ${key}"
+    debug "[get_meta] Querying IMDS for ${key} via systemd-imds"
 
-    if [[ -z $imds_endpoint || -z $imds_token || -z $imds_interface ]]; then
-        error "[get_meta] Unable to obtain IMDS token, endpoint, or interface"
-        return 1
-    fi
-    local url="${imds_endpoint}/meta-data/${key}"
     local meta rc
-    local curl_opts=(
-        -sS
-        --max-time 5
-        -H "X-aws-ec2-metadata-token:${imds_token}"
-        -f
-        -A "$USER_AGENT")
-    if [[ "$imds_interface" != "$default_route" ]]; then
-        curl_opts+=(--interface "$imds_interface")
-    fi
-
     while [ $attempts -lt $max_tries ]; do
-        if [ "$max_tries" -gt 1 ]; then
-            meta=$(curl "${curl_opts[@]}" "$url" \
-                2> >(logger --id=$$ --priority "${syslog_facility}.err" --tag "$syslog_tag"))
-        else
-            # Single-attempt callers query keys that may legitimately be
-            # absent (e.g. ipv4-prefix when no prefix is delegated, or
-            # network-card on single-card instance types), so a 404 is an
-            # expected outcome rather than an error. Discard curl's stderr to
-            # match the summary error suppression below.
-            meta=$(curl "${curl_opts[@]}" "$url" 2> /dev/null)
+        rc=0
+        imds_stream_get "$key" "$refresh" || rc=$?
+        meta=$imds_value
+        if [ $rc -eq 2 ]; then
+            rc=0
+            meta=$("$systemd_imds_bin" --refresh "${refresh}" "/meta-data/${key}" \
+                2> >(logger --id=$$ --priority "${syslog_facility}.err" --tag "$syslog_tag")) || rc=$?
         fi
-        rc=$?
         if [ $rc -eq 0 ]; then
             echo "$meta"
             return 0
@@ -191,14 +145,16 @@ get_meta() {
 get_imds() {
     local key=$1
     local max_tries=${2:-10}
-    get_meta $key $max_tries
+    local refresh=${3:-$DEFAULT_REFRESH}
+    get_meta "$key" "$max_tries" "$refresh"
 }
 
 get_iface_imds() {
     local mac=$1
     local key=$2
     local max_tries=${3:-10}
-    get_imds network/interfaces/macs/${mac}/${key} $max_tries
+    local refresh=${4:-$DEFAULT_REFRESH}
+    get_imds "network/interfaces/macs/${mac}/${key}" "$max_tries" "$refresh"
 }
 
 # For adding and removing secondary IP allowing the config (ec2net_alias.conf) file to be deleted when all 
@@ -258,8 +214,9 @@ _install_and_reload() {
 get_and_validate_imds() {
     local mac=$1
     local key=$2
+    local refresh=${3:-$DEFAULT_REFRESH}
     local output
-    if ! output=$(get_iface_imds "$mac" "$key"); then
+    if ! output=$(get_iface_imds "$mac" "$key" 10 "$refresh"); then
         error "get_iface_imds failed for ${mac} (${key})"
         return 1
     fi
@@ -275,7 +232,7 @@ create_ipv4_aliases() {
     local mac=$2
     local all_addresses secondary_addresses
     subnet_supports_ipv4 "$iface" || return 0
-    if ! all_addresses=$(get_and_validate_imds "$mac" local-ipv4s); then
+    if ! all_addresses=$(get_and_validate_imds "$mac" local-ipv4s "$DYNAMIC_REFRESH"); then
         debug "unable to get local-ipv4s for ${iface}, skipping"
         return 0
     fi
@@ -380,7 +337,7 @@ create_rules() {
     # Every attached ENI has at least its own primary address in
     # local-ipv4s/ipv6s, so an empty response here is always a
     # genuine error or propagation delay, never legitimate.
-    if ! addrs=$(get_and_validate_imds "${ether}" "${local_addr_key}"); then
+    if ! addrs=$(get_and_validate_imds "${ether}" "${local_addr_key}" "$DYNAMIC_REFRESH"); then
         debug "create_rules: unable to get ${local_addr_key} for ${iface}, skipping"
         return 0
     fi
@@ -389,7 +346,7 @@ create_rules() {
     # error, rather than an empty response, if no prefixes are
     # assigned, so we are unable to distinguish between a service
     # error and a successful but empty response
-    prefixes=$(get_iface_imds ${ether} ${subnet_pd_key} 1 || true)
+    prefixes=$(get_iface_imds "${ether}" "${subnet_pd_key}" 1 "$DYNAMIC_REFRESH" || true)
 
     local source
     local file="$drop_in_dir/ec2net_policy_${family}.conf"
@@ -505,7 +462,7 @@ add_altnames() {
     local device_number=$3
     local network_card=$4
     local eni_id
-    eni_id=$(get_iface_imds "$ether" interface-id)
+    eni_id=$(get_iface_imds "$ether" interface-id 10 "$DEFAULT_REFRESH")
     # Interface altnames can also be added using systemd .link files.
     # However, in order to use them, we need to wait until a
     # systemd-networkd reload operation completes and then trigger a
@@ -589,7 +546,7 @@ _get_device_number() {
 
     local -i maxtries=60 ntries=0
     for (( ntries = 0; ntries < maxtries; ntries++ )); do
-        device_number=$(get_iface_imds "$ether" device-number 1)
+        device_number=$(get_iface_imds "$ether" device-number 1 "$PROPAGATION_REFRESH")
         # if either the device number or the card index are nonzero,
         # then we treat the value returned as valid.  Zero values for
         # both is only valid for the primary interface, which we've
@@ -644,7 +601,7 @@ _get_network_card() {
     # In the unlikely scenario where both markers are present the has_marker takes 
     # precedence.
     if [ -e "$no_marker" ] && [ ! -e "$has_marker" ]; then
-        network_card=$(get_iface_imds "$ether" network-card 1)
+        network_card=$(get_iface_imds "$ether" network-card 1 "$DYNAMIC_REFRESH")
         echo "${network_card:-0}"
         return 0
     fi
@@ -660,7 +617,7 @@ _get_network_card() {
 
     local -i ntries=0
     for (( ntries = 0; ntries < maxtries; ntries++ )); do
-        network_card=$(get_iface_imds "$ether" network-card 1)
+        network_card=$(get_iface_imds "$ether" network-card 1 "$PROPAGATION_REFRESH")
         if [ -n "$network_card" ]; then
             if [ ! -e "$has_marker" ] && [ ! -e "$no_marker" ]; then
                 touch "$has_marker"
@@ -693,7 +650,6 @@ setup_interface() {
     local -i device_number network_card rc
     iface=$1
     ether=$2
-    get_token "$iface"
 
     network_card=$(_get_network_card "$iface" "$ether")
     device_number=$(_get_device_number "$iface" "$ether" "$network_card")

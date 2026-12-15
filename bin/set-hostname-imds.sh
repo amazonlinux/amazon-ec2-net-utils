@@ -25,7 +25,6 @@ if [ -s "$hostname_file" ]; then
     exit 0
 fi
 
-get_token
 hostname=$(get_imds local-hostname)
 
 if [ -n "$hostname" ]; then
